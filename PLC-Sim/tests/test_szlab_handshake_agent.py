@@ -280,9 +280,11 @@ def test_s04_three_action_handshake_changes_sensor_and_resets() -> None:
         adapter,
         position=1,
         process_delay=1.0,
+        initial_values={handshake.s04_sensor(1): False},
     )
     simulator.initialize()
     assert adapter.read(handshake.s04_status(1)) == 1
+    assert adapter.read(handshake.s04_sensor(1)) is False
 
     adapter.write(handshake.ROBOT_TASK_NUMBER, 7)
     adapter.write(handshake.S04_ROBOT_POSITION, 1)
@@ -338,6 +340,65 @@ def test_s04_three_action_handshake_changes_sensor_and_resets() -> None:
     assert adapter.read(handshake.s04_sensor(1)) is False
     assert adapter.read(handshake.ROBOT_TOOL_PAYLOAD_SENSOR) is True
     assert simulator.completed_actions == 3
+
+
+def test_snapshot_write_failure_does_not_stop_handshake_loop(
+    monkeypatch: Any, tmp_path: Path, capsys: Any,
+) -> None:
+    """状态文件被占用时，主循环仍观察完整动作周期并正常断开连接。"""
+
+    connection = {"connected": False, "disconnected": False}
+    phases: list[str] = []
+    snapshots: list[Any] = []
+
+    class Adapter:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def connect(self) -> None:
+            connection["connected"] = True
+
+        def disconnect(self) -> None:
+            connection["disconnected"] = True
+
+    class Simulator:
+        completed_actions = 0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def protocol_snapshot(self) -> dict[str, Any]:
+            return {"scenario": "all", "phases": list(phases)}
+
+        def step(self) -> list[Any]:
+            phase = ("accepted", "completed", "reset")[len(phases)]
+            phases.append(phase)
+            if phase == "completed":
+                self.completed_actions = 1
+            return [handshake.HandshakeEvent(
+                "szlab_mixer_stirrer.run_stirring", phase,
+                {"position": 6, "process": 1, "duration_seconds": 0},
+            )]
+
+        def all_cycles_idle(self) -> bool:
+            return phases[-1:] == ["reset"]
+
+    def blocked_snapshot(path: Any, snapshot: Any) -> None:
+        snapshots.append(snapshot)
+        raise PermissionError("snapshot temporarily locked")
+
+    monkeypatch.setattr(handshake, "OpcUaVariableAdapter", Adapter)
+    monkeypatch.setattr(handshake, "WorkflowHandshakeSimulator", Simulator)
+    monkeypatch.setattr(handshake, "write_snapshot_atomic", blocked_snapshot)
+    monkeypatch.setattr(handshake.time, "sleep", lambda _delay: None)
+    assert handshake.main([
+        "serve", "--no-initialize", "--no-s1-http", "--max-actions", "1",
+        "--state-file", str(tmp_path / "state.json"),
+    ]) == 0
+    assert phases == ["accepted", "completed", "reset"]
+    assert connection == {"connected": True, "disconnected": True}
+    assert len(snapshots) >= 5
+    assert "写入仿真状态快照失败，握手继续" in capsys.readouterr().err
 
 
 def test_s06_handshake_produces_fresh_done_cycle() -> None:
@@ -1074,6 +1135,8 @@ def test_one_package_session_runs_every_opc_protocol_family_without_restart() ->
         process_delay=0,
     )
     simulator.initialize()
+    assert adapter.read(handshake.s04_sensor(1)) is True
+    assert adapter.read(handshake.s04_sensor(2)) is False
 
     def finish_cycle(
         request: dict[str, Any],

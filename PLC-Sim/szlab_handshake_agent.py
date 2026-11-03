@@ -1488,12 +1488,17 @@ class WorkflowHandshakeSimulator:
             ):
                 values.update(
                     {
-                        s04_sensor(position_id): not (
-                            "robot_s04" in scenario_components
-                            or self.workflow in SINGLE_SAMPLE_WORKFLOWS
-                        )
-                        and "stirrer" in scenario_components
-                        and position_id == self.position,
+                        # all 是设备包默认场景：默认工位启动时就有烧杯，直接搅拌不必先放杯。
+                        # 单样品、以及场景里自带 S04 机器人的流程仍从空工位开始。
+                        s04_sensor(position_id): (
+                            position_id == self.position
+                            and "stirrer" in scenario_components
+                            and self.workflow not in SINGLE_SAMPLE_WORKFLOWS
+                            and (
+                                self.workflow == "all"
+                                or "robot_s04" not in scenario_components
+                            )
+                        ),
                         s04_allow(position_id): True,
                         s04_status(position_id): 1,
                         s04_done(position_id): False,
@@ -2933,10 +2938,17 @@ def main(argv: list[str] | None = None) -> int:
                     protocol_snapshot = simulator.protocol_snapshot()
                     if s1_server is not None:
                         protocol_snapshot["s1_http"] = s1_server.snapshot()
-                    write_snapshot_atomic(
-                        args.state_file,
-                        package_runtime.snapshot(protocol_snapshot),
-                    )
+                    try:
+                        write_snapshot_atomic(
+                            args.state_file,
+                            package_runtime.snapshot(protocol_snapshot),
+                        )
+                    except OSError as exc:
+                        print(
+                            f"写入仿真状态快照失败，握手继续: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
         def observe_s1(
             action: str, phase: str, detail: dict[str, Any]
