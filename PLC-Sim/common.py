@@ -1,11 +1,13 @@
 """共享 OPC 标量 CSV schema；不加载设备模型、GUI 或运行配置。"""
 from __future__ import annotations
 import csv
+import hashlib
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from opcua import ua
 
 log = logging.getLogger("plc-signals-csv")
@@ -122,4 +124,150 @@ def load_csv(path: Path) -> List[NodeDef]:
 
         nodes.append(NodeDef(name_cn, name_en, ntype, dtype, nid))
     log.info("CSV 解析完成：共 %d 个 VARIABLE 节点", len(nodes))
+    return nodes
+
+
+DEFAULT_MAP: Dict[str, Any] = {
+    "BOOLEAN": False,
+    "BYTE": 0,
+    "INT16": 0,
+    "INT32": 0,
+    "FLOAT": 0.0,
+    "DOUBLE": 0.0,
+    "STRING": "",
+}
+OCC_RE = re.compile(r"占位|空闲")
+
+_PTLC_TYPE_MAP = {
+    "BOOLEAN": "BOOLEAN",
+    "BOOL": "BOOLEAN",
+    "BYTE": "BYTE",
+    "INT16": "INT16",
+    "INT": "INT16",
+    "INT32": "INT32",
+    "DINT": "INT32",
+    "FLOAT": "FLOAT",
+    "REAL": "FLOAT",
+    "DOUBLE": "DOUBLE",
+    "LREAL": "DOUBLE",
+    "STRING": "STRING",
+}
+_HOST_L2_FIELDS = {"ActionCode", "RequestSeq", "Start", "Reset"}
+_PLC_L2_FIELDS = {
+    "State",
+    "ActiveCode",
+    "AcceptedSeq",
+    "CompletedSeq",
+    "Step",
+    "ErrorCode",
+    "SafeState",
+    "Retryable",
+}
+_MAINTENANCE_NODES = {"Sampling_clean_count"}
+
+
+def setup_logging(name: str) -> logging.Logger:
+    """给直接启动的 Server 装一个控制台日志器。"""
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    return logging.getLogger(name)
+
+
+def default_csv_path() -> Path:
+    """源码目录里的演示变量表。"""
+
+    return Path(__file__).resolve().parent / "data" / "demo_variables.csv"
+
+
+def load_csvs(paths: Iterable[Path | str]) -> List[NodeDef]:
+    """合并多份 CSV，同名节点保留先出现的定义。"""
+
+    nodes: List[NodeDef] = []
+    seen: set[str] = set()
+    for path in paths:
+        for node in load_csv(Path(path)):
+            if node.name_cn in seen:
+                continue
+            seen.add(node.name_cn)
+            nodes.append(node)
+    return nodes
+
+
+def node_defs_fingerprint(nodes: Sequence[NodeDef]) -> str:
+    """按节点语义计算顺序无关的指纹。"""
+
+    rows = sorted(
+        (
+            node.name_cn,
+            node.name_en,
+            node.node_type,
+            node.data_type,
+            node.node_id,
+            node.array_len,
+            node.browse_path,
+            node.write_owner,
+        )
+        for node in nodes
+    )
+    return hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()
+
+
+def load_yaml(path: str | Path) -> Any:
+    """读取 YAML。调用方负责处理缺失的 PyYAML。"""
+
+    import yaml
+
+    return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+
+
+def _ptlc_write_owner(name: str, comment: str) -> str:
+    if name in _MAINTENANCE_NODES:
+        return "maintenance"
+    field = name.split("_L2_", 1)[1] if "_L2_" in name else ""
+    if field in _HOST_L2_FIELDS:
+        return "host"
+    if field in _PLC_L2_FIELDS:
+        return "plc"
+    if "PLC 写" in comment:
+        return "plc"
+    if any(
+        token in comment
+        for token in ("仅上位机写", "PC/HMI 写", "PC 写入", "仅 PC 写", "PC 或 HMI 写")
+    ):
+        return "host"
+    return "shared"
+
+
+def load_ptlc_nodes(path: Path | str, ns_index: int = 4) -> List[NodeDef]:
+    """把 PTLC 节点 YAML 展开成带浏览路径和写所有权的节点表。"""
+
+    document = load_yaml(path) or {}
+    browse_path = tuple(str(part) for part in (document.get("gvl_path") or []))
+    nodes: List[NodeDef] = []
+    for name, spec in (document.get("nodes") or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        raw_type = str(spec.get("type") or "").strip()
+        data_type = _PTLC_TYPE_MAP.get(raw_type.upper())
+        if not data_type:
+            log.warning("未知 PTLC 数据类型 %r（%s），跳过", raw_type, name)
+            continue
+        comment = str(spec.get("comment") or "")
+        array_len = int(spec.get("array_len") or 0)
+        nodes.append(
+            NodeDef(
+                name_cn=str(name),
+                name_en="",
+                node_type="VARIABLE",
+                data_type=data_type,
+                node_id=f"ns={ns_index};s={name}",
+                array_len=array_len,
+                browse_path=browse_path,
+                write_owner=_ptlc_write_owner(str(name), comment),
+            )
+        )
+    log.info("PTLC 节点表解析完成：共 %d 个变量", len(nodes))
     return nodes

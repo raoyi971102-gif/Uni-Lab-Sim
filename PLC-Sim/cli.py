@@ -2,8 +2,26 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import Sequence
-from . import __version__
+
+try:
+    from . import __version__
+except ImportError:  # ``python -m gui.backend`` 把本目录放在模块搜索路径顶层。
+    __version__ = "0.2.6"
+
+
+def runtime_command(
+    command: str,
+    script: Path,
+    args: Sequence[str],
+    python_executable: str | None = None,
+) -> list[str]:
+    """冻结程序重入自身；源码运行则用指定解释器执行脚本。"""
+
+    if getattr(sys, "frozen", False):
+        return [sys.executable, command, *list(args)]
+    return [python_executable or sys.executable, str(script), *list(args)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
